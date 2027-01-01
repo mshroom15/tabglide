@@ -97,11 +97,12 @@ Choose either method:
 
 ## Controls & Shortcuts
 
+No Android app (APK) is needed — TabGlide pushes a tiny standalone daemon via ADB once per reboot and swaps control between your Mac and tablet cleanly via a global keyboard shortcut (no flaky edge-sliding or cursor drift).
+
 | Action | Control |
 | --- | --- |
-| **Move to Tablet** | Push cursor gently past the **left edge** of your Mac screen |
-| **Return to Mac** | Push cursor past the **right edge** of the tablet screen |
-| **Toggle Mac ↔ Tablet** | `⌃⌥Tab` (`Control + Option + Tab`) |
+| **Swap Mac ↔ Tablet** *(Default)* | `⌥\`` (`Option + Backtick`) |
+| **Alternative Swap Shortcuts** *(selectable in menu bar)* | `Double-Tap Right ⌥`, `⌃⌥Tab`, `Double-Tap Right ⌘`, `⌥Space` |
 | **Emergency Return to Mac** | `⌃⌥Esc` (`Control + Option + Esc`) |
 | **Paste Mac Clipboard to Tablet** | `⌃⌥V` (`Control + Option + V`) — types clipboard text via UHID keyboard |
 | **Smart Mac Shortcuts** *(default ON)* | `Cmd + C/V/X/Z/A/T/W/L` → `Ctrl + ...` on Android; `Ctrl + H` Home, `Ctrl + Tab` Recents, `Ctrl + Backspace` Back |
@@ -113,7 +114,7 @@ TabGlide works identically in both **normal One UI mode** and **Samsung DeX**. S
 
 ## Safety Guarantees
 
-- **No stuck cursor:** A 500 ms ping/pong heartbeat automatically releases control back to macOS if Wi-Fi drops for >1.8 s.
+- **Zero stuck cursor:** All network writes run asynchronously off the `CGEventTap` thread (so Wi-Fi hiccups never stall macOS input), a 750 ms watchdog verifies tap state and connection health, and Mac cursor position is saved & restored cleanly on return.
 - **No stuck keys or buttons:** Returning to Mac or losing connection immediately sends an all-keys-up and all-buttons-up HID report on the tablet.
 - **Clean exit:** macOS sleep, screen lock, `Quit`, `SIGINT`, and `SIGTERM` all unconditionally restore cursor visibility and association.
 

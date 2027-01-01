@@ -1,16 +1,43 @@
 import Foundation
 
+enum ToggleShortcut: String, CaseIterable {
+    case optionBacktick = "option_backtick"
+    case doubleRightOption = "double_right_option"
+    case ctrlOptionTab = "ctrl_option_tab"
+    case doubleRightCommand = "double_right_command"
+    case optionSpace = "option_space"
+
+    var label: String {
+        switch self {
+        case .optionBacktick:     return "⌥`  (Option + Backtick)"
+        case .doubleRightOption:  return "Double-Tap Right ⌥ (Option)"
+        case .ctrlOptionTab:      return "⌃⌥Tab  (Control + Option + Tab)"
+        case .doubleRightCommand: return "Double-Tap Right ⌘ (Command)"
+        case .optionSpace:        return "⌥Space  (Option + Space)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .optionBacktick:     return "⌥`"
+        case .doubleRightOption:  return "2× Right ⌥"
+        case .ctrlOptionTab:      return "⌃⌥Tab"
+        case .doubleRightCommand: return "2× Right ⌘"
+        case .optionSpace:        return "⌥Space"
+        }
+    }
+}
+
 final class AppSettings {
     static let shared = AppSettings()
     private let defaults = UserDefaults.standard
 
     private enum Keys {
-        static let enabled = "tabglide.enabled"
+        static let toggleShortcut = "tabglide.toggleShortcut"
         static let sensitivity = "tabglide.sensitivity"
         static let scrollSpeed = "tabglide.scrollSpeed"
         static let naturalScroll = "tabglide.naturalScroll"
         static let cmdToCtrl = "tabglide.cmdToCtrl"
-        static let edgeThreshold = "tabglide.edgeThreshold"
         static let lastIPs = "tabglide.lastIPs"
         static let manualIP = "tabglide.manualIP"
         static let showHUD = "tabglide.showHUD"
@@ -18,21 +45,23 @@ final class AppSettings {
 
     private init() {
         defaults.register(defaults: [
-            Keys.enabled: true,
+            Keys.toggleShortcut: ToggleShortcut.optionBacktick.rawValue,
             Keys.sensitivity: 1.0,
             Keys.scrollSpeed: 1.0,
             Keys.naturalScroll: true,
             Keys.cmdToCtrl: true,
-            Keys.edgeThreshold: 18.0,
             Keys.showHUD: true,
             Keys.lastIPs: [String](),
             Keys.manualIP: ""
         ])
     }
 
-    var enabled: Bool {
-        get { defaults.bool(forKey: Keys.enabled) }
-        set { defaults.set(newValue, forKey: Keys.enabled) }
+    var toggleShortcut: ToggleShortcut {
+        get {
+            let raw = defaults.string(forKey: Keys.toggleShortcut) ?? ToggleShortcut.optionBacktick.rawValue
+            return ToggleShortcut(rawValue: raw) ?? .optionBacktick
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.toggleShortcut) }
     }
 
     var sensitivity: Double {
@@ -53,11 +82,6 @@ final class AppSettings {
     var cmdToCtrl: Bool {
         get { defaults.bool(forKey: Keys.cmdToCtrl) }
         set { defaults.set(newValue, forKey: Keys.cmdToCtrl) }
-    }
-
-    var edgePushThreshold: Double {
-        get { max(2.0, min(80.0, defaults.double(forKey: Keys.edgeThreshold))) }
-        set { defaults.set(newValue, forKey: Keys.edgeThreshold) }
     }
 
     var showHUD: Bool {

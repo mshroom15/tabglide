@@ -74,9 +74,9 @@ func (d *DiscoveryService) listenLoop() {
 }
 
 // broadcastLoop enumerates EVERY active IPv4 interface (wlan0, swlan0 hotspot, ap0, rndis0, etc.)
-// every 2 seconds and sends a beacon to each interface's directed broadcast address + 255.255.255.255.
+// every 1.5 seconds and sends a beacon to each interface's directed broadcast address + 255.255.255.255.
 func (d *DiscoveryService) broadcastLoop() {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
 	d.sendBeacons()

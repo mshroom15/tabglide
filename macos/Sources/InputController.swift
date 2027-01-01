@@ -9,18 +9,21 @@ final class InputController {
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var watchdogTimer: Timer?
 
     private(set) var isOnTablet = false
-    private var tabletWidth: Double = 2304.0
-    private var tabletHeight: Double = 1440.0
+    private var cursorLocked = false
+    private var savedMacCursorPos: CGPoint = CGPoint(x: 400, y: 400)
 
-    // Virtual cursor position tracked on the tablet for seamless right-edge return
-    private var virtX: Double = 2300.0
-    private var virtY: Double = 720.0
-    private var edgePushAccum: Double = 0.0
-    private var returnPushAccum: Double = 0.0
+    // Swallow the matching keyUp of the shortcut that just toggled focus
+    private var swallowNextKeyUpCode: UInt16?
 
-    // Trackpad continuous scroll accumulators (prevents jumpy scroll)
+    // Double-tap modifier detector (Right Option = 0x3D, Right Command = 0x36)
+    private var lastModTapKeyCode: UInt16 = 0
+    private var lastModTapReleaseTime: CFAbsoluteTime = 0
+    private var modDownAloneKeyCode: UInt16?
+
+    // Trackpad continuous scroll accumulators
     private var scrollAccumY: Double = 0.0
     private var scrollAccumX: Double = 0.0
 
@@ -28,9 +31,6 @@ final class InputController {
     private var mouseButtonsMask: UInt8 = 0
     private var pressedHIDKeys: [UInt8] = []
     private var currentModifiers: UInt8 = 0
-
-    // Cached leftmost display bounds
-    private var leftmostScreenFrame: CGRect = CGRect(x: 0, y: 0, width: 1512, height: 982)
 
     private init() {}
 
@@ -41,14 +41,17 @@ final class InputController {
     }
 
     func updateTabletResolution(width: Int, height: Int) {
-        tabletWidth = Double(max(width, 600))
-        tabletHeight = Double(max(height, 400))
+        // Kept for future use / telemetry
     }
 
     @discardableResult
     func start() -> Bool {
         if eventTap != nil { return true }
-        refreshScreenBounds()
+
+        // Eliminate macOS's default 250ms post-warp input freeze!
+        if let src = CGEventSource(stateID: .hidSystemState) {
+            src.localEventsSuppressionInterval = 0.0
+        }
 
         let mask: CGEventMask =
             (1 << CGEventType.mouseMoved.rawValue) |
@@ -89,10 +92,27 @@ final class InputController {
 
         self.eventTap = tap
         self.runLoopSource = source
+
+        // Safety watchdog: ensures tap stays alive and cursor NEVER gets stuck if connection drops
+        watchdogTimer?.invalidate()
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if let tap = self.eventTap, !CGEvent.tapIsEnabled(tap: tap) {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            if self.isOnTablet && !NetworkManager.shared.isConnected {
+                self.forceReturnToMac()
+            }
+            if !self.isOnTablet && self.cursorLocked {
+                self.unlockMacCursor()
+            }
+        }
         return true
     }
 
     func stop() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
         forceReturnToMac()
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -104,30 +124,11 @@ final class InputController {
         runLoopSource = nil
     }
 
-    func refreshScreenBounds() {
-        // CoreGraphics coordinate space: main display origin (0,0) at top-left, Y increases downward
-        var displayCount: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &displayCount)
-        guard displayCount > 0 else { return }
-        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
-        CGGetActiveDisplayList(displayCount, &displays, &displayCount)
-
-        var leftmost = CGDisplayBounds(CGMainDisplayID())
-        for d in displays {
-            let b = CGDisplayBounds(d)
-            if b.minX < leftmost.minX {
-                leftmost = b
-            }
-        }
-        leftmostScreenFrame = leftmost
-    }
-
     func toggleFocus() {
         if isOnTablet {
             forceReturnToMac()
         } else if NetworkManager.shared.isConnected {
-            let loc = CGEvent(source: nil)?.location ?? CGPoint(x: leftmostScreenFrame.minX, y: leftmostScreenFrame.midY)
-            enterTablet(fromMacY: loc.y)
+            enterTablet()
         }
     }
 
@@ -137,32 +138,34 @@ final class InputController {
         NetworkManager.shared.send(WireProtocol.encodeTypeText(text))
     }
 
-    func enterTablet(fromMacY macY: CGFloat) {
+    private func lockMacCursor() {
+        guard !cursorLocked else { return }
+        savedMacCursorPos = CGEvent(source: nil)?.location ?? savedMacCursorPos
+        cursorLocked = true
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
+        CGDisplayHideCursor(CGMainDisplayID())
+    }
+
+    private func unlockMacCursor() {
+        if cursorLocked {
+            cursorLocked = false
+            CGDisplayShowCursor(CGMainDisplayID())
+        }
+        // Always re-associate unconditionally for safety
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+    }
+
+    func enterTablet() {
         guard !isOnTablet, NetworkManager.shared.isConnected else { return }
-        refreshScreenBounds()
         isOnTablet = true
-        edgePushAccum = 0
-        returnPushAccum = 0
         scrollAccumX = 0
         scrollAccumY = 0
         mouseButtonsMask = 0
         pressedHIDKeys.removeAll()
         currentModifiers = 0
 
-        let relY = max(0.0, min(1.0, Double((macY - leftmostScreenFrame.minY) / max(leftmostScreenFrame.height, 1.0))))
-        virtX = tabletWidth - 4.0
-        virtY = relY * tabletHeight
-
-        // Lock and hide Mac cursor cleanly
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
-        CGDisplayHideCursor(CGMainDisplayID())
-        // Park hidden Mac cursor away from edges so macOS hot corners don't trigger
-        let center = CGPoint(x: leftmostScreenFrame.midX, y: leftmostScreenFrame.midY)
-        CGWarpMouseCursorPosition(center)
-
-        // Ask tablet for latest orientation/resolution and snap Android's cursor to right edge
-        NetworkManager.shared.send(WireProtocol.encodeScreenQuery())
-        NetworkManager.shared.send(WireProtocol.encodeEnterEdge(edge: WireProtocol.edgeRight, yNorm: UInt16(relY * 65535.0)))
+        lockMacCursor()
+        NetworkManager.shared.send(WireProtocol.encodeReleaseAll())
 
         DispatchQueue.main.async {
             self.onFocusChanged?(true)
@@ -172,36 +175,27 @@ final class InputController {
     func forceReturnToMac() {
         let wasOnTablet = isOnTablet
         isOnTablet = false
-        edgePushAccum = 0
-        returnPushAccum = 0
         scrollAccumX = 0
         scrollAccumY = 0
         mouseButtonsMask = 0
         pressedHIDKeys.removeAll()
         currentModifiers = 0
 
-        // Always restore Mac cursor visibility & association (safety guarantee!)
-        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-        CGDisplayShowCursor(CGMainDisplayID())
+        unlockMacCursor()
 
         if wasOnTablet {
             NetworkManager.shared.send(WireProtocol.encodeReleaseAll())
-            refreshScreenBounds()
-            let relY = max(0.05, min(0.95, virtY / max(tabletHeight, 1.0)))
-            let targetY = leftmostScreenFrame.minY + CGFloat(relY) * leftmostScreenFrame.height
-            let targetX = leftmostScreenFrame.minX + 10.0
-            CGWarpMouseCursorPosition(CGPoint(x: targetX, y: targetY))
-
+            // Restore Mac cursor cleanly to the exact spot where you left it
+            CGWarpMouseCursorPosition(savedMacCursorPos)
             DispatchQueue.main.async {
                 self.onFocusChanged?(false)
             }
         }
     }
 
-    // MARK: - Core CGEventTap Handler
+    // MARK: - Core CGEventTap Handler (100% Non-Blocking!)
 
     private func handleCGEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        // Auto-recover if macOS ever disables our tap on timeout
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -209,64 +203,131 @@ final class InputController {
             return Unmanaged.passUnretained(event)
         }
 
-        // Global hotkeys (work whether on Mac OR on Tablet!)
-        if type == .keyDown {
+        // Swallow leftover keyUp from our own toggle hotkey
+        if type == .keyUp {
             let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-            let flags = event.flags
-            let ctrlOpt = flags.contains(.maskControl) && flags.contains(.maskAlternate) && !flags.contains(.maskCommand)
-
-            // Ctrl + Option + Esc -> Emergency return to Mac
-            if ctrlOpt && keyCode == 0x35 {
-                forceReturnToMac()
+            if swallowNextKeyUpCode == keyCode {
+                swallowNextKeyUpCode = nil
                 return nil
             }
-            // Ctrl + Option + Tab -> Toggle Mac <-> Tablet
-            if ctrlOpt && keyCode == 0x30 {
+        }
+
+        // Cancel any pending double-tap modifier sequence if another key was pressed
+        if type == .keyDown {
+            modDownAloneKeyCode = nil
+        }
+
+        // Handle double-tap Right Option / Right Command toggle shortcuts
+        if type == .flagsChanged {
+            if checkDoubleTapToggle(event: event) {
                 toggleFocus()
                 return nil
             }
-            // Ctrl + Option + V -> Paste Mac clipboard onto Tablet
-            if ctrlOpt && keyCode == 0x09 && (isOnTablet || NetworkManager.shared.isConnected) {
-                pasteMacClipboardToTablet()
+        }
+
+        // Handle key-combo global shortcuts (work on BOTH Mac and Tablet!)
+        if type == .keyDown {
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = event.flags
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+            // Always-available emergency escape: Ctrl + Option + Esc
+            if flags.contains(.maskControl) && flags.contains(.maskAlternate) && !flags.contains(.maskCommand) && keyCode == 0x35 {
+                swallowNextKeyUpCode = keyCode
+                forceReturnToMac()
                 return nil
+            }
+
+            // Clipboard paste: Ctrl + Option + V
+            if !isRepeat && flags.contains(.maskControl) && flags.contains(.maskAlternate) && !flags.contains(.maskCommand) && keyCode == 0x09 {
+                if NetworkManager.shared.isConnected {
+                    swallowNextKeyUpCode = keyCode
+                    pasteMacClipboardToTablet()
+                    return nil
+                }
+            }
+
+            // Configured Swap Shortcut
+            if !isRepeat && matchesKeyComboToggle(keyCode: keyCode, flags: flags) {
+                if isOnTablet || NetworkManager.shared.isConnected {
+                    swallowNextKeyUpCode = keyCode
+                    toggleFocus()
+                    return nil
+                }
             }
         }
 
+        // When on Mac, pass every normal event straight through untouched!
         if !isOnTablet {
-            return handleOnMacEvent(type: type, event: event)
-        } else {
-            return handleOnTabletEvent(type: type, event: event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        return handleOnTabletEvent(type: type, event: event)
+    }
+
+    private func matchesKeyComboToggle(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        let ctrl = flags.contains(.maskControl)
+        let opt = flags.contains(.maskAlternate)
+        let cmd = flags.contains(.maskCommand)
+        let shift = flags.contains(.maskShift)
+
+        switch AppSettings.shared.toggleShortcut {
+        case .optionBacktick:
+            // Backtick / ~ keyCode = 0x32 (and ISO § = 0x0A)
+            return opt && !ctrl && !cmd && !shift && (keyCode == 0x32 || keyCode == 0x0A)
+        case .ctrlOptionTab:
+            return ctrl && opt && !cmd && !shift && keyCode == 0x30
+        case .optionSpace:
+            return opt && !ctrl && !cmd && !shift && keyCode == 0x31
+        case .doubleRightOption, .doubleRightCommand:
+            return false
         }
     }
 
-    private func handleOnMacEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard type == .mouseMoved || type == .leftMouseDragged else {
-            return Unmanaged.passUnretained(event)
+    private func checkDoubleTapToggle(event: CGEvent) -> Bool {
+        let shortcut = AppSettings.shared.toggleShortcut
+        let targetKey: UInt16
+        let targetFlag: CGEventFlags
+        switch shortcut {
+        case .doubleRightOption:
+            targetKey = 0x3D // Right Option
+            targetFlag = .maskAlternate
+        case .doubleRightCommand:
+            targetKey = 0x36 // Right Command
+            targetFlag = .maskCommand
+        default:
+            return false
         }
-        guard AppSettings.shared.enabled, NetworkManager.shared.isConnected else {
-            edgePushAccum = 0
-            return Unmanaged.passUnretained(event)
+
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        guard keyCode == targetKey else {
+            modDownAloneKeyCode = nil
+            return false
         }
 
-        let loc = event.location
-        let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
+        let flags = event.flags
+        let isDown = flags.contains(targetFlag)
+        let otherMods = flags.intersection([.maskControl, .maskShift, .maskAlternate, .maskCommand]).subtracting(targetFlag)
+        if !otherMods.isEmpty {
+            modDownAloneKeyCode = nil
+            return false
+        }
 
-        // Detect cursor pressing against the LEFT edge of the leftmost Mac display
-        // Ignore top 28px (menu bar / Apple icon) and bottom 10px (hot corner)
-        let inSafeYBand = (loc.y > leftmostScreenFrame.minY + 28.0) && (loc.y < leftmostScreenFrame.maxY - 10.0)
-        let atLeftEdge = loc.x <= leftmostScreenFrame.minX + 1.5
-
-        if atLeftEdge && inSafeYBand && dx < 0 {
-            edgePushAccum += abs(dx)
-            if edgePushAccum >= AppSettings.shared.edgePushThreshold {
-                enterTablet(fromMacY: loc.y)
-                return nil
+        let now = CFAbsoluteTimeGetCurrent()
+        if isDown {
+            modDownAloneKeyCode = targetKey
+        } else if modDownAloneKeyCode == targetKey {
+            modDownAloneKeyCode = nil
+            if lastModTapKeyCode == targetKey && (now - lastModTapReleaseTime) < 0.32 {
+                lastModTapKeyCode = 0
+                lastModTapReleaseTime = 0
+                return isOnTablet || NetworkManager.shared.isConnected
+            } else {
+                lastModTapKeyCode = targetKey
+                lastModTapReleaseTime = now
             }
-        } else if !atLeftEdge || dx > 0 {
-            edgePushAccum = 0
         }
-
-        return Unmanaged.passUnretained(event)
+        return false
     }
 
     private func handleOnTabletEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -280,31 +341,8 @@ final class InputController {
             let rawDX = Double(event.getIntegerValueField(.mouseEventDeltaX))
             let rawDY = Double(event.getIntegerValueField(.mouseEventDeltaY))
             let sens = AppSettings.shared.sensitivity
-            let scaledDX = rawDX * sens
-            let scaledDY = rawDY * sens
-
-            if scaledDX == 0 && scaledDY == 0 {
-                return nil
-            }
-
-            // Update virtual cursor on tablet & detect right-edge return to Mac
-            let nextX = virtX + scaledDX
-            virtY = max(0.0, min(tabletHeight, virtY + scaledDY))
-
-            if nextX > tabletWidth {
-                virtX = tabletWidth
-                returnPushAccum += (nextX - tabletWidth)
-                if returnPushAccum >= max(10.0, AppSettings.shared.edgePushThreshold * 0.75) {
-                    forceReturnToMac()
-                    return nil
-                }
-            } else {
-                virtX = max(0.0, nextX)
-                returnPushAccum = 0
-            }
-
-            let sendDX = Int16(max(-30000, min(30000, Int(scaledDX.rounded()))))
-            let sendDY = Int16(max(-30000, min(30000, Int(scaledDY.rounded()))))
+            let sendDX = Int16(max(-30000, min(30000, Int((rawDX * sens).rounded()))))
+            let sendDY = Int16(max(-30000, min(30000, Int((rawDY * sens).rounded()))))
             if sendDX != 0 || sendDY != 0 {
                 NetworkManager.shared.send(WireProtocol.encodeMouseMove(dx: sendDX, dy: sendDY))
             }
@@ -386,8 +424,6 @@ final class InputController {
     private func handleScrollEvent(_ event: CGEvent) {
         let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
         let speed = AppSettings.shared.scrollSpeed
-        // Note: on macOS, positive point delta = scroll up (towards top of content) when natural scroll is enabled in macOS.
-        // Android HID wheel: positive = scroll up (content moves down), negative = scroll down.
         let dirSign: Double = AppSettings.shared.naturalScroll ? 1.0 : -1.0
 
         var vSteps: Int = 0

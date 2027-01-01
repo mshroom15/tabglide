@@ -4,7 +4,7 @@ struct ADBBootstrapResult {
     let success: Bool
     let message: String
     let candidateIPs: [String]
-    let usbForwardReady: Bool
+    let adbForwardReady: Bool
 }
 
 final class ADBManager {
@@ -55,61 +55,49 @@ final class ADBManager {
     }
 
     /// Discovers any USB or Wireless ADB devices (including Android 11+ mDNS _adb-tls-connect._tcp),
-    /// pushes tabglide-agent if needed, starts it daemonized, and extracts the tablet's Wi-Fi/hotspot IPs.
+    /// pushes tabglide-agent if needed, starts it daemonized, extracts the tablet's Wi-Fi/hotspot IPs,
+    /// AND configures `adb forward tcp:48292 tcp:48292` as a guaranteed fallback even on AP-isolated hotspots.
     func autoBootstrap(forceRestart: Bool = false, completion: @escaping (ADBBootstrapResult) -> Void) {
         queue.async {
             if self.isBootstrapping {
-                completion(ADBBootstrapResult(success: false, message: "ADB scan already running", candidateIPs: [], usbForwardReady: false))
+                completion(ADBBootstrapResult(success: false, message: "ADB scan already running", candidateIPs: [], adbForwardReady: false))
                 return
             }
             self.isBootstrapping = true
             defer { self.isBootstrapping = false }
 
             guard let adb = self.findADBPath() else {
-                completion(ADBBootstrapResult(success: false, message: "adb not found (install via: brew install android-platform-tools)", candidateIPs: [], usbForwardReady: false))
+                completion(ADBBootstrapResult(success: false, message: "adb not found (brew install android-platform-tools)", candidateIPs: [], adbForwardReady: false))
                 return
             }
             guard let agentBin = self.findAgentBinaryPath() else {
-                completion(ADBBootstrapResult(success: false, message: "Embedded tabglide-agent binary not found", candidateIPs: [], usbForwardReady: false))
+                completion(ADBBootstrapResult(success: false, message: "Embedded tabglide-agent binary not found", candidateIPs: [], adbForwardReady: false))
                 return
             }
 
-            // Step 1: Auto-connect any Android Wireless Debugging mDNS services (_adb-tls-connect._tcp)
-            if let mdns = self.runCommand(adb, ["mdns", "services"], timeout: 3.0) {
-                for line in mdns.output.split(separator: "\n") {
-                    let s = String(line)
-                    if s.contains("_adb-tls-connect._tcp") {
-                        let parts = s.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
-                        if let endpoint = parts.last, endpoint.contains(":") {
-                            _ = self.runCommand(adb, ["connect", endpoint], timeout: 3.5)
+            // Step 1: Check currently attached devices first; only invoke mdns connect if none are ready
+            var readySerials = self.listReadyDevices(adb: adb)
+            if readySerials.isEmpty {
+                if let mdns = self.runCommand(adb, ["mdns", "services"], timeout: 3.0) {
+                    for line in mdns.output.split(separator: "\n") {
+                        let s = String(line)
+                        if s.contains("_adb-tls-connect._tcp") {
+                            let parts = s.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
+                            if let endpoint = parts.last, endpoint.contains(":") {
+                                _ = self.runCommand(adb, ["connect", endpoint], timeout: 3.5)
+                            }
                         }
                     }
                 }
-            }
-
-            // Step 2: List attached ready devices
-            guard let devOut = self.runCommand(adb, ["devices", "-l"], timeout: 3.0) else {
-                completion(ADBBootstrapResult(success: false, message: "adb devices timed out", candidateIPs: [], usbForwardReady: false))
-                return
-            }
-
-            var readySerials: [(serial: String, isUSB: Bool)] = []
-            for rawLine in devOut.output.split(separator: "\n") {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                if line.isEmpty || line.hasPrefix("List of devices") { continue }
-                let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-                guard cols.count >= 2, cols[1] == "device" else { continue }
-                let serial = cols[0]
-                let isUSB = !serial.contains(":") && !serial.contains("_adb-tls-connect")
-                readySerials.append((serial, isUSB))
+                readySerials = self.listReadyDevices(adb: adb)
             }
 
             guard let target = readySerials.first(where: { $0.isUSB }) ?? readySerials.first else {
-                completion(ADBBootstrapResult(success: false, message: "No ADB device attached", candidateIPs: [], usbForwardReady: false))
+                completion(ADBBootstrapResult(success: false, message: "No ADB device attached", candidateIPs: [], adbForwardReady: false))
                 return
             }
 
-            // Step 3: Check if tabglide-agent is already running
+            // Step 2: Check if tabglide-agent is already running
             var needsStart = forceRestart
             if !needsStart {
                 let pidCheck = self.runCommand(adb, ["-s", target.serial, "shell", "pidof tabglide-agent"], timeout: 3.0)
@@ -122,30 +110,26 @@ final class ADBManager {
             if needsStart {
                 let pushRes = self.runCommand(adb, ["-s", target.serial, "push", agentBin, "/data/local/tmp/tabglide-agent"], timeout: 12.0)
                 if pushRes?.exitCode != 0 {
-                    completion(ADBBootstrapResult(success: false, message: "adb push failed: \(pushRes?.output ?? "")", candidateIPs: [], usbForwardReady: false))
+                    completion(ADBBootstrapResult(success: false, message: "adb push failed: \(pushRes?.output ?? "")", candidateIPs: [], adbForwardReady: false))
                     return
                 }
                 _ = self.runCommand(adb, ["-s", target.serial, "shell", "chmod 755 /data/local/tmp/tabglide-agent"], timeout: 3.0)
                 let startRes = self.runCommand(adb, ["-s", target.serial, "shell", "/data/local/tmp/tabglide-agent --daemon"], timeout: 6.0)
                 if startRes?.exitCode != 0 {
-                    completion(ADBBootstrapResult(success: false, message: "Failed starting agent: \(startRes?.output ?? "")", candidateIPs: [], usbForwardReady: false))
+                    completion(ADBBootstrapResult(success: false, message: "Failed starting agent: \(startRes?.output ?? "")", candidateIPs: [], adbForwardReady: false))
                     return
                 }
             }
 
-            // Step 4: Set up USB fallback forward if connected over USB
-            var usbForwardReady = false
-            if target.isUSB {
-                let fwd = self.runCommand(adb, ["-s", target.serial, "forward", "tcp:\(WireProtocol.controlPort)", "tcp:\(WireProtocol.controlPort)"], timeout: 3.0)
-                usbForwardReady = (fwd?.exitCode == 0)
-            }
+            // Step 3: Set up `adb forward` on BOTH USB and Wireless ADB devices as a guaranteed tunnel fallback!
+            let fwd = self.runCommand(adb, ["-s", target.serial, "forward", "tcp:\(WireProtocol.controlPort)", "tcp:\(WireProtocol.controlPort)"], timeout: 3.0)
+            let adbForwardReady = (fwd?.exitCode == 0)
 
-            // Step 5: Extract all tablet LAN/Wi-Fi/Hotspot IPv4 addresses directly from the tablet!
+            // Step 4: Extract all tablet LAN/Wi-Fi/Hotspot IPv4 addresses directly from the tablet!
             var ips: [String] = []
             if let ipOut = self.runCommand(adb, ["-s", target.serial, "shell", "ip -4 -o addr show"], timeout: 3.0) {
                 for line in ipOut.output.split(separator: "\n") {
                     let s = String(line)
-                    // Skip loopback and cellular rmnet
                     if s.contains(" lo ") || s.contains(" rmnet") || s.contains(" ccmni") || s.contains(" dummy") {
                         continue
                     }
@@ -158,7 +142,6 @@ final class ADBManager {
                 }
             }
 
-            // Also include host IP if serial itself is ip:port
             if target.serial.contains(":") {
                 let hostPart = String(target.serial.split(separator: ":").first ?? "")
                 if hostPart.split(separator: ".").count == 4 && !ips.contains(hostPart) {
@@ -168,9 +151,9 @@ final class ADBManager {
 
             completion(ADBBootstrapResult(
                 success: true,
-                message: "Agent active on \(target.serial)",
+                message: "Agent active on \(target.serial) (\(ips.joined(separator: ", ")))",
                 candidateIPs: ips,
-                usbForwardReady: usbForwardReady
+                adbForwardReady: adbForwardReady
             ))
         }
     }
@@ -178,7 +161,7 @@ final class ADBManager {
     func pairAndBootstrap(pairEndpoint: String, pairingCode: String, connectEndpoint: String?, completion: @escaping (ADBBootstrapResult) -> Void) {
         queue.async {
             guard let adb = self.findADBPath() else {
-                completion(ADBBootstrapResult(success: false, message: "adb not found", candidateIPs: [], usbForwardReady: false))
+                completion(ADBBootstrapResult(success: false, message: "adb not found", candidateIPs: [], adbForwardReady: false))
                 return
             }
 
@@ -187,7 +170,7 @@ final class ADBManager {
             if !trimmedPair.isEmpty && !trimmedCode.isEmpty {
                 let pairRes = self.runCommand(adb, ["pair", trimmedPair, trimmedCode], timeout: 10.0)
                 guard let pairRes = pairRes, pairRes.exitCode == 0 else {
-                    completion(ADBBootstrapResult(success: false, message: "Pairing failed: \(pairRes?.output ?? "timeout")", candidateIPs: [], usbForwardReady: false))
+                    completion(ADBBootstrapResult(success: false, message: "Pairing failed: \(pairRes?.output ?? "timeout")", candidateIPs: [], adbForwardReady: false))
                     return
                 }
             }
@@ -195,14 +178,28 @@ final class ADBManager {
             if let conn = connectEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines), !conn.isEmpty {
                 let connRes = self.runCommand(adb, ["connect", conn], timeout: 6.0)
                 if connRes?.exitCode != 0 {
-                    completion(ADBBootstrapResult(success: false, message: "adb connect failed: \(connRes?.output ?? "timeout")", candidateIPs: [], usbForwardReady: false))
+                    completion(ADBBootstrapResult(success: false, message: "adb connect failed: \(connRes?.output ?? "timeout")", candidateIPs: [], adbForwardReady: false))
                     return
                 }
             }
 
-            // Now run normal bootstrap (which also checks mDNS _adb-tls-connect._tcp)
             self.autoBootstrap(forceRestart: true, completion: completion)
         }
+    }
+
+    private func listReadyDevices(adb: String) -> [(serial: String, isUSB: Bool)] {
+        guard let devOut = runCommand(adb, ["devices", "-l"], timeout: 3.0) else { return [] }
+        var list: [(serial: String, isUSB: Bool)] = []
+        for rawLine in devOut.output.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("List of devices") { continue }
+            let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard cols.count >= 2, cols[1] == "device" else { continue }
+            let serial = cols[0]
+            let isUSB = !serial.contains(":") && !serial.contains("_adb-tls-connect")
+            list.append((serial, isUSB))
+        }
+        return list
     }
 
     private func runCommand(_ launchPath: String, _ args: [String], timeout: TimeInterval) -> (exitCode: Int32, output: String)? {

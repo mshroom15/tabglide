@@ -126,8 +126,8 @@ func handleClient(conn net.Conn, vinput *VirtualInput, getInfo func() HelloPacke
 
 	reader := bufio.NewReaderSize(conn, 4096)
 	for {
-		// Expect at least a ping every 500ms from Mac; 4s read timeout kills dead Wi-Fi sockets fast.
-		_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+		// Expect a ping every 1s from Mac; 12s deadline tolerates brief hotspot powersave spikes.
+		_ = conn.SetReadDeadline(time.Now().Add(12 * time.Second))
 		ev, err := ReadClientMessage(reader)
 		if err != nil {
 			if err != io.EOF {
@@ -179,30 +179,37 @@ func queryDeviceName() string {
 }
 
 var wmSizeRe = regexp.MustCompile(`(\d+)x(\d+)`)
-var rotRe = regexp.MustCompile(`mCurrentOrientation=(\d)|SurfaceOrientation:\s*(\d)|rotation=(\d)`)
+var logicalFrameRe = regexp.MustCompile(`Viewport INTERNAL:.*?logicalFrame=\[0,\s*0,\s*(\d+),\s*(\d+)\]`)
+var rotRe = regexp.MustCompile(`mCurrentOrientation=(\d)|SurfaceOrientation:\s*(\d)|rotation=(\d)|orientation=(\d)`)
 
 func queryScreenSize() (uint16, uint16) {
 	// Default Galaxy Tab S9 FE landscape resolution if wm isn't available
 	var w, h int = 2304, 1440
 
-	if out, err := exec.Command("wm", "size").Output(); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		// Prefer Override size if present (last line), else Physical size
-		for i := len(lines) - 1; i >= 0; i-- {
-			if m := wmSizeRe.FindStringSubmatch(lines[i]); len(m) == 3 {
-				pw, _ := strconv.Atoi(m[1])
-				ph, _ := strconv.Atoi(m[2])
-				if pw > 0 && ph > 0 {
-					w, h = pw, ph
-					break
+	// Best source on modern Android / Samsung One UI: dumpsys input logicalFrame (already accounts for rotation!)
+	if out, err := exec.Command("dumpsys", "input").Output(); err == nil {
+		s := string(out)
+		if m := logicalFrameRe.FindStringSubmatch(s); len(m) == 3 {
+			lw, _ := strconv.Atoi(m[1])
+			lh, _ := strconv.Atoi(m[2])
+			if lw > 0 && lh > 0 {
+				return uint16(lw), uint16(lh)
+			}
+		}
+		if outWm, err := exec.Command("wm", "size").Output(); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(outWm)), "\n")
+			for i := len(lines) - 1; i >= 0; i-- {
+				if m := wmSizeRe.FindStringSubmatch(lines[i]); len(m) == 3 {
+					pw, _ := strconv.Atoi(m[1])
+					ph, _ := strconv.Atoi(m[2])
+					if pw > 0 && ph > 0 {
+						w, h = pw, ph
+						break
+					}
 				}
 			}
 		}
-	}
-
-	// Detect rotation (0/2 = natural orientation, 1/3 = rotated 90/270 degrees)
-	if out, err := exec.Command("dumpsys", "input").Output(); err == nil {
-		if m := rotRe.FindStringSubmatch(string(out)); len(m) > 0 {
+		if m := rotRe.FindStringSubmatch(s); len(m) > 0 {
 			for _, g := range m[1:] {
 				if g == "1" || g == "3" {
 					w, h = h, w
