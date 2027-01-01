@@ -1,0 +1,21 @@
+# Build outputs
+build/
+*.app/
+tabglide-agent
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Go
+*.test
+*.out
