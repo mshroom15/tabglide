@@ -215,6 +215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manualIP.target = self
         connMenu.addItem(manualIP)
 
+        let disableWirelessADB = NSMenuItem(title: "Turn Off Tablet Wireless Debugging (Hide Notification)", action: #selector(disableWirelessADBAction), keyEquivalent: "")
+        disableWirelessADB.target = self
+        connMenu.addItem(disableWirelessADB)
+
         connMenu.addItem(.separator())
 
         let diag = NSMenuItem(title: "Show Connection Log…", action: #selector(showDiagnosticsAction), keyEquivalent: "")
@@ -431,6 +435,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppSettings.shared.manualIP = ip
         if !ip.isEmpty {
             NetworkManager.shared.connectDirect(host: ip)
+        }
+    }
+
+    @objc private func disableWirelessADBAction() {
+        ADBManager.shared.disableWirelessDebugging { [weak self] ok, msg in
+            DispatchQueue.main.async {
+                if ok {
+                    self?.hud.show(text: "Wireless Debugging OFF")
+                } else {
+                    self?.showAlert(title: "Wireless Debugging", message: msg)
+                }
+            }
         }
     }
 

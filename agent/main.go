@@ -45,12 +45,22 @@ func main() {
 	log.Printf("Virtual HID Mouse + Keyboard registered via /dev/uhid")
 
 	deviceName := queryDeviceName()
-	getInfo := func() HelloPacket {
+	cachedW, cachedH := queryScreenSize()
+	var infoMu sync.Mutex
+	getCachedInfo := func() HelloPacket {
+		infoMu.Lock()
+		defer infoMu.Unlock()
+		return HelloPacket{ScreenW: cachedW, ScreenH: cachedH, DeviceName: deviceName}
+	}
+	refreshInfo := func() HelloPacket {
 		w, h := queryScreenSize()
+		infoMu.Lock()
+		cachedW, cachedH = w, h
+		infoMu.Unlock()
 		return HelloPacket{ScreenW: w, ScreenH: h, DeviceName: deviceName}
 	}
 
-	disc := NewDiscoveryService(*port, getInfo)
+	disc := NewDiscoveryService(*port, getCachedInfo)
 	disc.Start()
 	defer disc.Stop()
 
@@ -92,13 +102,15 @@ func main() {
 			_ = activeConn.Close()
 		}
 		activeConn = conn
+		disc.SetConnected(true)
 		activeMu.Unlock()
 
 		go func(c net.Conn) {
-			handleClient(c, vinput, getInfo)
+			handleClient(c, vinput, refreshInfo)
 			activeMu.Lock()
 			if activeConn == c {
 				activeConn = nil
+				disc.SetConnected(false)
 				vinput.ReleaseAll()
 			}
 			activeMu.Unlock()

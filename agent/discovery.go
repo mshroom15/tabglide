@@ -5,20 +5,34 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 type DiscoveryService struct {
 	controlPort int
 	getInfo     func() HelloPacket
+	connected   atomic.Bool
+	lastDiscAt  atomic.Int64
 	stopCh      chan struct{}
 }
 
 func NewDiscoveryService(controlPort int, getInfo func() HelloPacket) *DiscoveryService {
-	return &DiscoveryService{
+	d := &DiscoveryService{
 		controlPort: controlPort,
 		getInfo:     getInfo,
 		stopCh:      make(chan struct{}),
+	}
+	d.lastDiscAt.Store(time.Now().Unix())
+	return d
+}
+
+// SetConnected pauses periodic UDP broadcasts while a Mac is connected to save tablet battery.
+func (d *DiscoveryService) SetConnected(c bool) {
+	was := d.connected.Swap(c)
+	if was && !c {
+		// Just disconnected: burst beacons briefly so Mac can reconnect quickly
+		d.lastDiscAt.Store(time.Now().Unix())
 	}
 }
 
@@ -38,8 +52,8 @@ func (d *DiscoveryService) Stop() {
 	close(d.stopCh)
 }
 
-// listenLoop responds directly (unicast) to TABGLIDE_PING packets from the Mac.
-// Direct unicast replies often work on personal hotspots even when reverse broadcasts are dropped.
+// listenLoop sleeps in the kernel (0% CPU) and responds immediately (unicast) whenever
+// the Mac sends TABGLIDE_PING — works even during long idle periods.
 func (d *DiscoveryService) listenLoop() {
 	addr := &net.UDPAddr{IP: net.IPv4zero, Port: DefaultDiscoveryPort}
 	conn, err := net.ListenUDP("udp4", addr)
@@ -73,19 +87,28 @@ func (d *DiscoveryService) listenLoop() {
 	}
 }
 
-// broadcastLoop enumerates EVERY active IPv4 interface (wlan0, swlan0 hotspot, ap0, rndis0, etc.)
-// every 1.5 seconds and sends a beacon to each interface's directed broadcast address + 255.255.255.255.
+// broadcastLoop sends beacons only while disconnected:
+// - Every 2s for 30s after startup or disconnect (fast reconnection)
+// - Every 12s when idle longer (minimal Wi-Fi radio wakeups; listenLoop still replies instantaneously!)
+// - 0 broadcasts while connected (zero unnecessary battery drain)
 func (d *DiscoveryService) broadcastLoop() {
-	ticker := time.NewTicker(1500 * time.Millisecond)
-	defer ticker.Stop()
-
 	d.sendBeacons()
 	for {
+		interval := 12 * time.Second
+		if !d.connected.Load() {
+			if time.Now().Unix()-d.lastDiscAt.Load() < 30 {
+				interval = 2 * time.Second
+			}
+		}
+		timer := time.NewTimer(interval)
 		select {
 		case <-d.stopCh:
+			timer.Stop()
 			return
-		case <-ticker.C:
-			d.sendBeacons()
+		case <-timer.C:
+			if !d.connected.Load() {
+				d.sendBeacons()
+			}
 		}
 	}
 }
@@ -135,7 +158,6 @@ func collectBroadcastTargets() []bcastTarget {
 			if ip4 == nil || ip4.IsLoopback() {
 				continue
 			}
-			// Skip cellular rmnet interfaces (only LAN/Wi-Fi/Hotspot/USB-tether)
 			if strings.HasPrefix(iface.Name, "rmnet") || strings.HasPrefix(iface.Name, "ccmni") {
 				continue
 			}

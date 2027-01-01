@@ -1,6 +1,7 @@
 import Cocoa
 import CoreGraphics
 import ApplicationServices
+import Darwin
 
 final class InputController {
     static let shared = InputController()
@@ -47,6 +48,9 @@ final class InputController {
     @discardableResult
     func start() -> Bool {
         if eventTap != nil { return true }
+
+        // Allow our background menu-bar app to hide the macOS cursor globally over movies/videos/fullscreen apps
+        enableBackgroundCursorControl()
 
         // Eliminate macOS's default 250ms post-warp input freeze!
         if let src = CGEventSource(stateID: .hidSystemState) {
@@ -138,10 +142,31 @@ final class InputController {
         NetworkManager.shared.send(WireProtocol.encodeTypeText(text))
     }
 
+    /// Enables `SetsCursorInBackground` on WindowServer (same mechanism used by Synergy/Deskflow)
+    /// so `CGDisplayHideCursor` actually hides the cursor globally over Safari/Chrome/VLC/fullscreen movies.
+    private func enableBackgroundCursorControl() {
+        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY) else { return }
+        typealias MainConnFn = @convention(c) () -> UInt32
+        typealias SetPropFn = @convention(c) (UInt32, UInt32, CFString, CFTypeRef) -> Int32
+        guard let mainSym = dlsym(handle, "CGSMainConnectionID"),
+              let propSym = dlsym(handle, "CGSSetConnectionProperty") else { return }
+        let getMainConn = unsafeBitCast(mainSym, to: MainConnFn.self)
+        let setProp = unsafeBitCast(propSym, to: SetPropFn.self)
+        let cid = getMainConn()
+        _ = setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
     private func lockMacCursor() {
         guard !cursorLocked else { return }
         savedMacCursorPos = CGEvent(source: nil)?.location ?? savedMacCursorPos
         cursorLocked = true
+
+        // Park off the middle of any video (far right edge, middle height — avoids Dock, Menu Bar, and all 4 Hot Corners)
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let parkPoint = CGPoint(x: bounds.maxX - 1.0, y: bounds.midY)
+        CGWarpMouseCursorPosition(parkPoint)
+
+        // Lock cursor position & hide globally over all foreground apps and videos
         CGAssociateMouseAndMouseCursorPosition(boolean_t(0))
         CGDisplayHideCursor(CGMainDisplayID())
     }

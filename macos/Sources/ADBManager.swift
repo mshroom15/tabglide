@@ -187,6 +187,26 @@ final class ADBManager {
         }
     }
 
+    func disableWirelessDebugging(completion: @escaping (Bool, String) -> Void) {
+        queue.async {
+            guard let adb = self.findADBPath() else {
+                completion(false, "adb not found")
+                return
+            }
+            let ready = self.listReadyDevices(adb: adb)
+            guard let target = ready.first else {
+                completion(false, "No ADB device currently connected")
+                return
+            }
+            let res = self.runCommand(adb, ["-s", target.serial, "shell", "settings put global adb_wifi_enabled 0"], timeout: 4.0)
+            if res?.exitCode == 0 {
+                completion(true, "Wireless Debugging turned OFF — tabglide-agent stays running!")
+            } else {
+                completion(false, "Could not toggle setting: \(res?.output ?? "timeout")")
+            }
+        }
+    }
+
     private func listReadyDevices(adb: String) -> [(serial: String, isUSB: Bool)] {
         guard let devOut = runCommand(adb, ["devices", "-l"], timeout: 3.0) else { return [] }
         var list: [(serial: String, isUSB: Bool)] = []
