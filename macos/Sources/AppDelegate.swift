@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cmdToCtrlItem: NSMenuItem!
     private var naturalScrollItem: NSMenuItem!
     private var hudItem: NSMenuItem!
+    private var launchAtLoginItem: NSMenuItem!
     private var accessibilityBannerItem: NSMenuItem!
 
     private var currentState: ConnectionState = .searching("Starting…")
@@ -90,13 +91,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenuBar()
         wireCallbacks()
-        setupSleepHandlers()
+        setupSystemObservers()
 
-        if !InputController.hasAccessibilityPermission(prompt: true) {
+        let hasAX = InputController.hasAccessibilityPermission(prompt: true)
+        TabGlideStore.shared.hasAccessibility = hasAX
+
+        if !hasAX {
             accessibilityBannerItem.isHidden = false
+            // Open Control Center on first launch if Accessibility still needs granting
+            ControlCenterWindowController.shared.showAndFocus()
             accessibilityTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 if InputController.hasAccessibilityPermission(prompt: false) {
                     self?.accessibilityBannerItem.isHidden = true
+                    TabGlideStore.shared.hasAccessibility = true
                     self?.accessibilityTimer?.invalidate()
                     self?.accessibilityTimer = nil
                     _ = InputController.shared.start()
@@ -110,12 +117,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NetworkManager.shared.start()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        ControlCenterWindowController.shared.showAndFocus()
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         InputController.shared.stop()
         NetworkManager.shared.stop()
     }
 
-    private func setupSleepHandlers() {
+    private func setupSystemObservers() {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
@@ -130,25 +142,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { _ in
             InputController.shared.forceReturnToMac()
         }
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("local.tabglide.openControlCenter"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            ControlCenterWindowController.shared.showAndFocus()
+        }
     }
 
     private func wireCallbacks() {
         NetworkManager.shared.onStateChange = { [weak self] state in
             guard let self = self else { return }
             self.currentState = state
+            TabGlideStore.shared.updateConnectionState(state)
             self.refreshUI()
         }
         NetworkManager.shared.onDisconnected = { [weak self] in
             InputController.shared.forceReturnToMac()
+            TabGlideStore.shared.isOnTablet = false
             self?.refreshUI()
         }
         NetworkManager.shared.onTabletScreenUpdate = { w, h in
             InputController.shared.updateTabletResolution(width: w, height: h)
         }
         InputController.shared.onFocusChanged = { [weak self] onTablet in
+            TabGlideStore.shared.isOnTablet = onTablet
             self?.refreshUI()
             let key = AppSettings.shared.toggleShortcut.shortLabel
             self?.hud.show(text: onTablet ? "← Controlling Tablet (\(key) to return)" : "MacBook Focus →")
+        }
+        TabGlideStore.shared.onSettingsChanged = { [weak self] in
+            self?.syncMenuCheckmarks()
+            self?.refreshUI()
         }
     }
 
@@ -171,6 +197,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(accessibilityBannerItem)
 
         menu.addItem(.separator())
+
+        let openCenter = NSMenuItem(title: "Open TabGlide Control Center…", action: #selector(openControlCenterAction), keyEquivalent: ",")
+        openCenter.target = self
+        menu.addItem(openCenter)
 
         jumpItem = NSMenuItem(title: "Swap to Tablet (\(AppSettings.shared.toggleShortcut.shortLabel))", action: #selector(toggleFocusAction), keyEquivalent: "")
         jumpItem.target = self
@@ -207,23 +237,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bootstrap.target = self
         connMenu.addItem(bootstrap)
 
-        let pair = NSMenuItem(title: "Pair Wireless Debugging (IP + 6-Digit Code)…", action: #selector(pairWirelessADBAction), keyEquivalent: "")
-        pair.target = self
-        connMenu.addItem(pair)
-
-        let manualIP = NSMenuItem(title: "Connect to Specific Tablet IP…", action: #selector(manualIPAction), keyEquivalent: "")
-        manualIP.target = self
-        connMenu.addItem(manualIP)
-
         let disableWirelessADB = NSMenuItem(title: "Turn Off Tablet Wireless Debugging (Hide Notification)", action: #selector(disableWirelessADBAction), keyEquivalent: "")
         disableWirelessADB.target = self
         connMenu.addItem(disableWirelessADB)
 
         connMenu.addItem(.separator())
 
-        let diag = NSMenuItem(title: "Show Connection Log…", action: #selector(showDiagnosticsAction), keyEquivalent: "")
-        diag.target = self
-        connMenu.addItem(diag)
+        let pair = NSMenuItem(title: "Pair Wireless Debugging…", action: #selector(openControlCenterAction), keyEquivalent: "")
+        pair.target = self
+        connMenu.addItem(pair)
 
         connItem.submenu = connMenu
         menu.addItem(connItem)
@@ -234,39 +256,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         cmdToCtrlItem = NSMenuItem(title: "Smart Mac Shortcuts (Cmd → Ctrl, Ctrl → Meta)", action: #selector(toggleCmdToCtrl), keyEquivalent: "")
         cmdToCtrlItem.target = self
-        cmdToCtrlItem.state = AppSettings.shared.cmdToCtrl ? .on : .off
         prefMenu.addItem(cmdToCtrlItem)
 
         naturalScrollItem = NSMenuItem(title: "Natural Trackpad Scroll", action: #selector(toggleNaturalScroll), keyEquivalent: "")
         naturalScrollItem.target = self
-        naturalScrollItem.state = AppSettings.shared.naturalScroll ? .on : .off
         prefMenu.addItem(naturalScrollItem)
 
         hudItem = NSMenuItem(title: "Show Focus HUD Pill", action: #selector(toggleHUD), keyEquivalent: "")
         hudItem.target = self
-        hudItem.state = AppSettings.shared.showHUD ? .on : .off
         prefMenu.addItem(hudItem)
 
-        prefMenu.addItem(.separator())
-
-        let sensSub = NSMenuItem(title: "Mouse Sensitivity", action: nil, keyEquivalent: "")
-        let sensMenu = NSMenu()
-        for (label, val) in [("Slow (0.6×)", 0.6), ("Normal (1.0×)", 1.0), ("Fast (1.4×)", 1.4), ("Very Fast (1.8×)", 1.8)] {
-            let item = NSMenuItem(title: label, action: #selector(setSensitivity(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = val
-            item.state = abs(AppSettings.shared.sensitivity - val) < 0.05 ? .on : .off
-            sensMenu.addItem(item)
-        }
-        sensSub.submenu = sensMenu
-        prefMenu.addItem(sensSub)
+        launchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchAtLoginItem.target = self
+        prefMenu.addItem(launchAtLoginItem)
 
         prefItem.submenu = prefMenu
         menu.addItem(prefItem)
 
         menu.addItem(.separator())
 
-        let tipItem = NSMenuItem(title: "Emergency Escape: ⌃⌥Esc  •  No Android APK Needed", action: nil, keyEquivalent: "")
+        let tipItem = NSMenuItem(title: "Emergency Escape: ⌃⌥Esc", action: nil, keyEquivalent: "")
         tipItem.isEnabled = false
         menu.addItem(tipItem)
 
@@ -275,6 +284,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+        syncMenuCheckmarks()
+    }
+
+    private func syncMenuCheckmarks() {
+        let store = TabGlideStore.shared
+        cmdToCtrlItem?.state = store.cmdToCtrl ? .on : .off
+        naturalScrollItem?.state = store.naturalScroll ? .on : .off
+        hudItem?.state = store.showHUD ? .on : .off
+        launchAtLoginItem?.state = store.launchAtLogin ? .on : .off
+        shortcutMenu?.items.forEach { item in
+            let raw = item.representedObject as? String
+            item.state = (raw == store.toggleShortcut.rawValue) ? .on : .off
+        }
     }
 
     private func updateStatusIcon(connected: Bool, onTablet: Bool) {
@@ -324,6 +346,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Actions
 
+    @objc private func openControlCenterAction() {
+        ControlCenterWindowController.shared.showAndFocus()
+    }
+
     @objc private func openAccessibilitySettings() {
         _ = InputController.hasAccessibilityPermission(prompt: true)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -341,9 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func selectShortcut(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let preset = ToggleShortcut(rawValue: raw) else { return }
-        AppSettings.shared.toggleShortcut = preset
-        shortcutMenu.items.forEach { $0.state = ($0 == sender) ? .on : .off }
-        refreshUI()
+        TabGlideStore.shared.toggleShortcut = preset
         hud.show(text: "Swap shortcut: \(preset.shortLabel)")
     }
 
@@ -355,6 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusLineItem.title = "○ Starting agent via ADB…"
         ADBManager.shared.autoBootstrap(forceRestart: true) { [weak self] res in
             DispatchQueue.main.async {
+                TabGlideStore.shared.actionFeedback = res.message
                 if res.success {
                     self?.hud.show(text: "Agent started on Tablet!")
                     if let firstIP = res.candidateIPs.first {
@@ -369,78 +394,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func pairWirelessADBAction() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Pair Android Wireless Debugging"
-        alert.informativeText = "No Android app is needed.\nOn your Galaxy Tab S9 FE:\nSettings → Developer options → Wireless debugging → Pair device with pairing code."
-        alert.addButton(withTitle: "Pair & Start Agent")
-        alert.addButton(withTitle: "Cancel")
-
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 320, height: 92))
-        stack.orientation = .vertical
-        stack.spacing = 8
-
-        let pairField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        pairField.placeholderString = "Pairing IP:Port (e.g. 192.168.10.140:37819)"
-
-        let codeField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        codeField.placeholderString = "6-digit Pairing Code (e.g. 482910)"
-
-        let connField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        connField.placeholderString = "Optional Connect IP:Port (leave blank for auto-mDNS)"
-
-        stack.addArrangedSubview(pairField)
-        stack.addArrangedSubview(codeField)
-        stack.addArrangedSubview(connField)
-        alert.accessoryView = stack
-
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        statusLineItem.title = "○ Pairing Wireless ADB…"
-        ADBManager.shared.pairAndBootstrap(
-            pairEndpoint: pairField.stringValue,
-            pairingCode: codeField.stringValue,
-            connectEndpoint: connField.stringValue.isEmpty ? nil : connField.stringValue
-        ) { [weak self] res in
-            DispatchQueue.main.async {
-                if res.success {
-                    self?.hud.show(text: "Paired & Agent Started!")
-                    if let firstIP = res.candidateIPs.first {
-                        NetworkManager.shared.connectDirect(host: firstIP)
-                    } else if res.adbForwardReady {
-                        NetworkManager.shared.connectDirect(host: "127.0.0.1")
-                    }
-                } else {
-                    self?.showAlert(title: "Wireless ADB Pairing", message: res.message)
-                }
-            }
-        }
-    }
-
-    @objc private func manualIPAction() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Connect to Specific Tablet IP"
-        alert.informativeText = "Enter your tablet's IP address on the current Wi-Fi or hotspot (leave blank to clear):"
-        alert.addButton(withTitle: "Connect")
-        alert.addButton(withTitle: "Cancel")
-
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = AppSettings.shared.manualIP
-        field.placeholderString = "e.g. 192.168.10.140"
-        alert.accessoryView = field
-
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let ip = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        AppSettings.shared.manualIP = ip
-        if !ip.isEmpty {
-            NetworkManager.shared.connectDirect(host: ip)
-        }
-    }
-
     @objc private func disableWirelessADBAction() {
         ADBManager.shared.disableWirelessDebugging { [weak self] ok, msg in
             DispatchQueue.main.async {
+                TabGlideStore.shared.actionFeedback = msg
                 if ok {
                     self?.hud.show(text: "Wireless Debugging OFF")
                 } else {
@@ -450,32 +407,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func showDiagnosticsAction() {
-        let logs = NetworkManager.shared.recentLogs.joined(separator: "\n")
-        let remembered = AppSettings.shared.lastKnownIPs.joined(separator: ", ")
-        let msg = "Remembered IPs: \(remembered.isEmpty ? "(none)" : remembered)\n\nRecent Events:\n\(logs.isEmpty ? "(none yet)" : logs)"
-        showAlert(title: "TabGlide Connection Log", message: msg)
-    }
-
     @objc private func toggleCmdToCtrl() {
-        AppSettings.shared.cmdToCtrl.toggle()
-        cmdToCtrlItem.state = AppSettings.shared.cmdToCtrl ? .on : .off
+        TabGlideStore.shared.cmdToCtrl.toggle()
     }
 
     @objc private func toggleNaturalScroll() {
-        AppSettings.shared.naturalScroll.toggle()
-        naturalScrollItem.state = AppSettings.shared.naturalScroll ? .on : .off
+        TabGlideStore.shared.naturalScroll.toggle()
     }
 
     @objc private func toggleHUD() {
-        AppSettings.shared.showHUD.toggle()
-        hudItem.state = AppSettings.shared.showHUD ? .on : .off
+        TabGlideStore.shared.showHUD.toggle()
     }
 
-    @objc private func setSensitivity(_ sender: NSMenuItem) {
-        guard let val = sender.representedObject as? Double else { return }
-        AppSettings.shared.sensitivity = val
-        sender.menu?.items.forEach { $0.state = ($0 == sender) ? .on : .off }
+    @objc private func toggleLaunchAtLogin() {
+        TabGlideStore.shared.setLaunchAtLogin(!TabGlideStore.shared.launchAtLogin)
     }
 
     @objc private func quitAction() {

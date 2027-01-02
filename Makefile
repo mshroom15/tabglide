@@ -1,16 +1,20 @@
-.PHONY: all build test clean run
+.PHONY: all build install test clean run
 
 all: build
 
 build:
-	@chmod +x scripts/build.sh
+	@chmod +x scripts/build.sh scripts/generate_icon.swift
 	@./scripts/build.sh
+
+install:
+	@chmod +x scripts/build.sh scripts/generate_icon.swift
+	@./scripts/build.sh --install
 
 test:
 	@cd agent && go test -v ./...
 
-run: build
-	@open build/TabGlide.app
+run: install
+	@open /Applications/TabGlide.app
 
 clean:
 	@rm -rf build

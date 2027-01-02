@@ -61,14 +61,14 @@ cd tabglide
 # Run Go protocol & UHID struct layout tests
 make test
 
-# Cross-compile Android arm64 agent + native macOS TabGlide.app (self-contained bundle)
-make build
+# Build & install self-contained TabGlide.app (with custom icon + embedded agent) to /Applications
+make install
 
-# Launch the menu-bar app
-open build/TabGlide.app
+# Launch TabGlide from /Applications (or via Spotlight)
+open /Applications/TabGlide.app
 ```
 
-> **Tip:** You can move `build/TabGlide.app` into `/Applications` — the compiled `tabglide-agent` binary is embedded inside `TabGlide.app/Contents/Resources/tabglide-agent`.
+> **Tip:** Opening **TabGlide** from `/Applications` or Spotlight while it's already running in the menu bar opens the **Control Center** window (with live latency, sensitivity/scroll sliders, Launch at Login, Wireless Debugging pairing, and connection logs).
 
 ---
 
